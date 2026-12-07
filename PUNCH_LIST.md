@@ -159,3 +159,21 @@
      confirm select-all sticks after a tap on a real phone (the 80 ms delay is a guess), confirm hover
      with a mouse/ChromeOS, and that MicroTasking's page links back to
      `https://vemcg.github.io/ActiveTasks/` (its session's side).
+
+## Ownership + repeat date (2026-12-06) — written both sides, not yet built or verified
+
+Shared with MicroTasking's session; contract in `SPEC.md` "Ownership and repeat date".
+
+- Done here: `RepeatInterval.kt`, `ToDoItem.repeatAtMicros`, `PendingOp.SET_REPEAT`, `TaskStore.completeForNow`
+  (+ `fullyCompleteItem`), `CompleteForNowDialog`, `dueItems` (not-yet-due items stay saved, off the lists),
+  taskId-only Web App calls, once-per-process `repair`, owner filter on import, new unit tests
+  (`RepeatIntervalTest`). Script side (MicroTasking repo, `scripts/populate_google_sheet.js`):
+  columns G/H, `getTasks`, `setRepeat`, `repair`, script lock, taskId required.
+- **Blocked at the time of writing:** `./gradlew compileDebugKotlin` fails before compiling, because the
+  Android SDK's `platforms/android-34/package.xml` is corrupt (garbage bytes from offset 8192) - an
+  environment problem, not code. Reinstall that platform (SDK Manager) and re-run `testDebugUnitTest`.
+- To do: redeploy the script (new deployment version) before running the new builds; verify on-device
+  that a MicroTasking snooze and an ActiveTasks "complete for now" hide/reappear at local midnight.
+- Open: hand-back ActiveTasks -> MicroTasking; MicroTasking's owner rule for its own "done for now"
+  (its session proposed importance and urgency both >= 0.5 -> ActiveTasks, which is not the user's
+  stated rule: awaiting the user).

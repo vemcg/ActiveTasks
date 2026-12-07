@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
+// Updated 2026-12-06, after version v0.2.0-32 feature-convergence 2026-09-26
 package com.activetasks.app
 
 import android.content.BroadcastReceiver
@@ -83,7 +84,7 @@ fun taskEventFor(change: PendingChange): TaskEvent? = when (change.op) {
         TaskEvent(TaskEvent.COMPLETED_FOR_NOW, change.taskId, change.category, change.description, eventAtEpochMs = change.queuedAtEpochMs)
     PendingOp.DELETE_ROW ->
         TaskEvent(TaskEvent.FULLY_COMPLETED, change.taskId, change.category, change.description, eventAtEpochMs = change.queuedAtEpochMs)
-    PendingOp.SET_PRIORITY -> null
+    PendingOp.SET_PRIORITY, PendingOp.SET_REPEAT -> null
 }
 
 /** Parses an incoming message; null if it isn't one, is from a newer contract version, or is missing its row identity. */

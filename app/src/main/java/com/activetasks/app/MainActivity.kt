@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-26, after version v0.2.0-31 feature-convergence 2026-09-26
+// Updated 2026-12-06, after version v0.2.0-32 feature-convergence 2026-09-26
 package com.activetasks.app
 
 import android.Manifest
@@ -66,6 +66,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -202,13 +203,26 @@ fun ActiveTasksApp(
     // category), and the not-yet-activated task whose priority dialog is open (with its draft values).
     var findTaskList by remember { mutableStateOf<String?>(null) }
     var activatingItem by remember { mutableStateOf<ToDoItem?>(null) }
+    // Complete for now: the item whose priority-and-repeat dialog is open (with its draft priority).
+    var completingItem by remember { mutableStateOf<ToDoItem?>(null) }
     fun savedSettingsDraft() = SettingsDraft(sheetUrl, appsScriptUrl, priorityTiltFromWeight(importanceWeight), topN, excludedCategories)
     var settingsDraft by remember { mutableStateOf(savedSettingsDraft()) }
     // True while Save Settings is waiting on the sync its connection change started.
     var savingSync by remember { mutableStateOf(false) }
     // Shown under the connection fields: the Save-triggered sync's outcome, or a note about a scan.
     var settingsMessage by remember { mutableStateOf("") }
-    val items by TaskStore.items.collectAsState()
+    val allItems by TaskStore.items.collectAsState()
+    // "Complete for now" items stay saved but are left off the lists until their repeat date (local
+    // midnight of the chosen day) arrives; the clock is re-read each minute so one reappears while
+    // the app is open.
+    var nowEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            nowEpochMs = System.currentTimeMillis()
+        }
+    }
+    val items = dueItems(allItems, nowEpochMs)
     val lists by TaskStore.lists.collectAsState()
     val stuckCount by TaskStore.stuckCount.collectAsState()
     val lastSyncMessage by TaskStore.lastSyncMessage.collectAsState()
@@ -348,8 +362,8 @@ fun ActiveTasksApp(
             onOpenSettings = { openSettings() },
             onFindTask = { openFindTask(it) },
             onAdjustItem = { editingItemId = it },
-            onCompleteForNow = { item -> TaskStore.completeItem(context, item, fully = false) },
-            onFullyComplete = { item -> TaskStore.completeItem(context, item, fully = true) }
+            onCompleteForNow = { item -> completingItem = item },
+            onFullyComplete = { item -> TaskStore.fullyCompleteItem(context, item) }
         )
     }
 
@@ -364,6 +378,21 @@ fun ActiveTasksApp(
             },
             onPriorityChange = { importance, urgency -> activatingItem = draft.copy(importance = importance, urgency = urgency) },
             onProgressChange = { progress -> activatingItem = draft.copy(progress = progress) }
+        )
+    }
+
+    completingItem?.let { draft ->
+        CompleteForNowDialog(
+            item = draft,
+            onPriorityChange = { importance, urgency -> completingItem = draft.copy(importance = importance, urgency = urgency) },
+            onCancel = { completingItem = null },
+            onConfirm = { amount, unit, sendToMicroTasking ->
+                TaskStore.completeForNow(
+                    context, draft, repeatAtMicros(System.currentTimeMillis(), amount, unit),
+                    owner = if (sendToMicroTasking) OWNER_MICROTASKING else OWNER_ACTIVETASKS
+                )
+                completingItem = null
+            }
         )
     }
 
@@ -854,7 +883,7 @@ fun CarouselScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                        // Room below the last card for the Find Task button floating over it.
+                        // Room below the last card for the Activate button floating over it.
                         contentPadding = PaddingValues(top = 8.dp, bottom = 88.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -868,22 +897,26 @@ fun CarouselScreen(
                         }
                     }
                 }
-                // Find Task for just this list (its tab), bottom right of each mini list screen.
-                // Drawn by hand as a plain primary-green circle with an onPrimary plus rather than a
+                // Activate, bottom right of each mini list screen: opens the picker for just this
+                // list's tab, to pull a task over from MicroTasking (it lists the Sheet's enabled but
+                // not-yet-active rows there). Drawn by hand as a plain primary-green pill rather than a
                 // FloatingActionButton: its defaults (primaryContainer) come out as Material's stock
                 // purple/pink under this palette, and this way the color can only be the app's own.
                 Surface(
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(28.dp),
                     color = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     shadowElevation = 6.dp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).size(56.dp)
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).height(56.dp)
                 ) {
                     Box(
-                        modifier = Modifier.fillMaxSize().clickable(role = Role.Button) { onFindTask(listName) },
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clickable(role = Role.Button) { onFindTask(listName) }
+                            .padding(horizontal = 24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = "Find task in $listName")
+                        Text("Activate", style = MaterialTheme.typography.titleMedium)
                     }
                 }
                 }
@@ -914,7 +947,7 @@ fun FindTaskScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Find Task") },
+                title = { Text(if (listName != null) "Activate in $listName" else "Find Task") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
@@ -1200,6 +1233,70 @@ fun ItemDetailDialog(
             Button(onClick = onDismiss) { Text(confirmLabel) }
         },
         dismissButton = onCancel?.let { cancel -> { OutlinedButton(onClick = cancel) { Text("Cancel") } } }
+    )
+}
+
+/**
+ * "Complete for now": re-set the item's importance and urgency (the matrix, starting where they
+ * were) and say when it should come back - a number of days, weeks or months. It reappears at the
+ * start of that day. Nothing happens until Confirm; Cancel (or tapping outside) leaves the item as it was.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CompleteForNowDialog(
+    item: ToDoItem,
+    onPriorityChange: (importance: Float, urgency: Float) -> Unit,
+    onCancel: () -> Unit,
+    onConfirm: (amount: Int, unit: RepeatUnit, sendToMicroTasking: Boolean) -> Unit
+) {
+    var sendToMicroTasking by remember { mutableStateOf(false) }
+    var amountText by remember { mutableStateOf("1") }
+    var unit by remember { mutableStateOf(RepeatUnit.WEEKS) }
+    val amount = amountText.toIntOrNull()?.takeIf { it in 1..999 }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(item.description) },
+        text = {
+            Column {
+                MatrixWidget(
+                    importance = item.importance,
+                    urgency = item.urgency,
+                    onChange = onPriorityChange,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "Show this again in…",
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it.filter(Char::isDigit).take(3) },
+                    singleLine = true,
+                    isError = amount == null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                    RepeatUnit.entries.forEach { option ->
+                        FilterChip(selected = unit == option, onClick = { unit = option }, label = { Text(option.label) })
+                    }
+                }
+                Text(
+                    "Who keeps it until then?",
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                    FilterChip(selected = !sendToMicroTasking, onClick = { sendToMicroTasking = false }, label = { Text("Keep with ActiveTasks") })
+                    FilterChip(selected = sendToMicroTasking, onClick = { sendToMicroTasking = true }, label = { Text("Send to MicroTasking") })
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { amount?.let { onConfirm(it, unit, sendToMicroTasking) } }, enabled = amount != null) { Text("Confirm") }
+        },
+        dismissButton = { OutlinedButton(onClick = onCancel) { Text("Cancel") } }
     )
 }
 

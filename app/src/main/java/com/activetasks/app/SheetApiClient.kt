@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-24, after version v0.2.0-24 main 2026-09-24
+// Updated 2026-12-06, after version v0.2.0-32 feature-convergence 2026-09-26
 package com.activetasks.app
 
 import org.json.JSONObject
@@ -38,24 +38,35 @@ fun parseSetupQr(scannedText: String): SetupQrPayload {
  * - CSV export includes hidden columns' raw data regardless of Sheets-UI hidden state, which
  * would defeat the "invisible to the user" requirement. See SPEC.md "Referral bridge".
  *
- * Contract as deployed by MicroTasking's repo (scripts/populate_google_sheet.js there), confirmed
- * 2026-09-18, `taskId` added since (backward-compatible - optional on both sides):
+ * Contract (v2, 2026-12-06) of MicroTasking's script (scripts/populate_google_sheet.js there):
  *   GET  {webAppUrl}?action=getPriorities
- *        -> {"ok":true,"rows":[{"category","description","importance","urgency","taskId"?}, ...]}
- *           - every referred row across every tab in one call, not one call per tab.
- *   POST {webAppUrl} {"action":"setPriority"|"clearPriority"|"deleteRow","category","description",
- *        "taskId"?, ["importance","urgency" for setPriority]} -> {"ok":true} or
- *        {"ok":false,"error":"..."}
- * Row identity is (category = tab name, description = column B text, exact trimmed match) unless
- * `taskId` is sent, in which case the server matches by that surrogate key instead - never a
- * row/gid index either way. `taskId` is MicroTasking's per-row surrogate key (its Sheet's hidden
- * "Task ID" column, stamped once and never recomputed); sending it makes writes survive a
- * description that's been renamed in the sheet since the row was read.
+ *        -> {"ok":true,"rows":[{"category","description","taskId","owner","repeatAtMicros"?,
+ *           "importance","urgency"}, ...]} - every row with a priority, across every tab, one call.
+ *   POST {webAppUrl} {"action":"repair"} -> {"ok":true,"tabs":N}: assigns missing Task IDs and
+ *        owners on every tab. Sent once per process start, before the first read.
+ *   POST {webAppUrl} {"action":"setPriority"|"setRepeat"|"clearPriority"|"deleteRow","taskId",
+ *        "category"?, ["importance","urgency" for setPriority/setRepeat], ["repeatAtMicros" for
+ *        setRepeat, "owner" for setRepeat: always sent, "ActiveTasks" or "MicroTasking"]} -> {"ok":true} or {"ok":false,"error","code"?}
+ * A row is addressed by `taskId` ALONE - never tab, row number or description; `category` rides
+ * along as an advisory hint only and the server ignores it. A request without a taskId is rejected,
+ * and this client never sends one (a queued change that has none is dropped, see [sendPendingChange]).
+ * `owner` is "MicroTasking" or "ActiveTasks"; `repeatAtMicros` is microseconds since the epoch.
  */
-data class SheetPriority(val importance: Float, val urgency: Float)
+data class SheetPriority(val importance: Float, val urgency: Float, val repeatAtMicros: Long? = null)
 
 /** One referred row as returned by `getPriorities`, before grouping by tab/category. */
-data class ReferredRow(val category: String, val description: String, val taskId: String?, val priority: SheetPriority)
+data class ReferredRow(
+    val category: String,
+    val description: String,
+    val taskId: String?,
+    val priority: SheetPriority,
+    /** "MicroTasking" / "ActiveTasks" as the Web App reports it; null from a script that predates ownership. */
+    val owner: String? = null
+)
+
+/** The owner value of a task that belongs to this app. */
+const val OWNER_ACTIVETASKS = "ActiveTasks"
+const val OWNER_MICROTASKING = "MicroTasking"
 
 private const val CONNECT_TIMEOUT_MS = 15_000
 private const val READ_TIMEOUT_MS = 15_000
@@ -69,6 +80,14 @@ private const val READ_TIMEOUT_MS = 15_000
  * list, since under the Sheet-definitive sync an empty result removes every item (SPEC.md
  * "Synchronization" > "What a sync does").
  */
+/**
+ * Asks the Web App to repair every tab (assign missing Task IDs and owners) - the startup pass
+ * either app may be the first to run. True when it reported success; a false (old script, network)
+ * is not fatal, the read that follows still works on whatever the Sheet already has.
+ */
+fun repairSheet(appsScriptUrl: String): Boolean =
+    postAction(appsScriptUrl, JSONObject().apply { put("action", "repair") }) == SheetWriteOutcome.Success
+
 fun fetchAllPriorities(appsScriptUrl: String): List<ReferredRow>? = runCatching {
     val (responseCode, responseBody) = httpGet("${appsScriptUrl.trimEnd('/')}?action=getPriorities")
     if (responseCode !in 200..299) return@runCatching null
@@ -86,8 +105,10 @@ fun fetchAllPriorities(appsScriptUrl: String): List<ReferredRow>? = runCatching 
             taskId = row.optString("taskId", "").ifBlank { null },
             priority = SheetPriority(
                 importance = row.optDouble("importance", 0.0).toFloat(),
-                urgency = row.optDouble("urgency", 0.0).toFloat()
-            )
+                urgency = row.optDouble("urgency", 0.0).toFloat(),
+                repeatAtMicros = if (row.has("repeatAtMicros") && !row.isNull("repeatAtMicros")) row.getLong("repeatAtMicros") else null
+            ),
+            owner = row.optString("owner", "").ifBlank { null }
         )
     }
 }.getOrNull()
@@ -122,7 +143,8 @@ sealed class SheetWriteOutcome {
 private val ROW_NOT_FOUND_MARKERS = listOf(
     "no tab named",
     "no row matching that description",
-    "no row with that task id"
+    "no row with that task id",
+    "no_such_row"
 )
 
 /**
@@ -137,7 +159,8 @@ fun parseWriteOutcome(responseCode: Int, responseBody: String): SheetWriteOutcom
         val json = JSONObject(responseBody)
         if (json.optBoolean("ok", false)) return SheetWriteOutcome.Success
         val error = json.optString("error", "")
-        if (ROW_NOT_FOUND_MARKERS.any { error.contains(it, ignoreCase = true) }) SheetWriteOutcome.RowNotFound
+        val code = json.optString("code", "")
+        if (ROW_NOT_FOUND_MARKERS.any { error.contains(it, ignoreCase = true) || code.equals(it, ignoreCase = true) }) SheetWriteOutcome.RowNotFound
         else SheetWriteOutcome.Failure(error.ifBlank { "Sheet reported failure with no error message" })
     }.getOrDefault(SheetWriteOutcome.Failure("Unexpected response body: ${responseBody.take(200)}"))
 }
@@ -204,62 +227,71 @@ private fun postAction(appsScriptUrl: String, body: JSONObject): SheetWriteOutco
     parseWriteOutcome(responseCode, responseBody)
 }.getOrElse { SheetWriteOutcome.Failure(it.message ?: it.javaClass.simpleName) }
 
-/**
- * "Complete (for now)": clears importance/urgency so MicroTasking can queue the row again.
- * [taskId], when the item has one, is sent alongside category/description so the write is
- * rename-proof even if the sheet's description text has changed since this item was imported.
- */
-fun clearSheetPriority(appsScriptUrl: String, category: String, description: String, taskId: String? = null): SheetWriteOutcome =
-    postAction(
-        appsScriptUrl,
-        JSONObject().apply {
-            put("action", "clearPriority")
-            put("category", category)
-            put("description", description)
-            if (taskId != null) put("taskId", taskId)
-        }
-    )
+/** Adds the fields every row write carries: the action, the task id (the only thing that finds the row) and the advisory tab. */
+private fun rowWrite(action: String, taskId: String, category: String): JSONObject = JSONObject().apply {
+    put("action", action)
+    put("taskId", taskId)
+    put("category", category)
+}
 
-/**
- * "Fully complete": deletes the row outright (checkbox + description + link + hidden columns).
- * [taskId] is sent the same way and for the same reason as in [clearSheetPriority].
- */
-fun deleteSheetRow(appsScriptUrl: String, category: String, description: String, taskId: String? = null): SheetWriteOutcome =
-    postAction(
-        appsScriptUrl,
-        JSONObject().apply {
-            put("action", "deleteRow")
-            put("category", category)
-            put("description", description)
-            if (taskId != null) put("taskId", taskId)
-        }
-    )
+/** Legacy "complete for now": clears importance/urgency and hands the row back to MicroTasking. Only used to drain an old queue. */
+fun clearSheetPriority(appsScriptUrl: String, taskId: String, category: String): SheetWriteOutcome =
+    postAction(appsScriptUrl, rowWrite("clearPriority", taskId, category))
 
-/** Re-triage: writes new importance/urgency to the row, sent the same way as [clearSheetPriority]. */
+/** "Fully complete": deletes the row outright (checkbox, description, link and hidden columns). */
+fun deleteSheetRow(appsScriptUrl: String, taskId: String, category: String): SheetWriteOutcome =
+    postAction(appsScriptUrl, rowWrite("deleteRow", taskId, category))
+
+/** Activation / re-triage: writes importance/urgency to the row, which also makes it ActiveTasks's. */
 fun setSheetPriority(
     appsScriptUrl: String,
+    taskId: String,
     category: String,
-    description: String,
-    taskId: String?,
     importance: Float,
     urgency: Float
 ): SheetWriteOutcome =
     postAction(
         appsScriptUrl,
-        JSONObject().apply {
-            put("action", "setPriority")
-            put("category", category)
-            put("description", description)
-            if (taskId != null) put("taskId", taskId)
+        rowWrite("setPriority", taskId, category).apply {
             put("importance", importance.toDouble())
             put("urgency", urgency.toDouble())
         }
     )
 
-/** Sends one queued Sheet write - see [PendingChange]. */
-fun sendPendingChange(appsScriptUrl: String, change: PendingChange): SheetWriteOutcome = when (change.op) {
-    PendingOp.CLEAR_PRIORITY -> clearSheetPriority(appsScriptUrl, change.category, change.description, change.taskId)
-    PendingOp.DELETE_ROW -> deleteSheetRow(appsScriptUrl, change.category, change.description, change.taskId)
-    PendingOp.SET_PRIORITY ->
-        setSheetPriority(appsScriptUrl, change.category, change.description, change.taskId, change.importance, change.urgency)
+/** "Complete for now": the row's new importance/urgency and the repeat date (microseconds since the epoch). */
+fun setSheetRepeat(
+    appsScriptUrl: String,
+    taskId: String,
+    category: String,
+    importance: Float,
+    urgency: Float,
+    repeatAtMicros: Long?,
+    owner: String?
+): SheetWriteOutcome =
+    postAction(
+        appsScriptUrl,
+        rowWrite("setRepeat", taskId, category).apply {
+            put("importance", importance.toDouble())
+            put("urgency", urgency.toDouble())
+            put("repeatAtMicros", repeatAtMicros ?: JSONObject.NULL)
+            if (owner != null) put("owner", owner)
+        }
+    )
+
+/**
+ * Sends one queued Sheet write - see [PendingChange]. A change with no task id can't be addressed
+ * (rows are found by task id alone), so it counts as [SheetWriteOutcome.RowNotFound]: dropped, not
+ * retried forever.
+ */
+fun sendPendingChange(appsScriptUrl: String, change: PendingChange): SheetWriteOutcome {
+    val taskId = change.taskId ?: return SheetWriteOutcome.RowNotFound
+    return when (change.op) {
+        PendingOp.CLEAR_PRIORITY -> clearSheetPriority(appsScriptUrl, taskId, change.category)
+        PendingOp.DELETE_ROW -> deleteSheetRow(appsScriptUrl, taskId, change.category)
+        PendingOp.SET_PRIORITY -> setSheetPriority(appsScriptUrl, taskId, change.category, change.importance, change.urgency)
+        PendingOp.SET_REPEAT ->
+            setSheetRepeat(
+                appsScriptUrl, taskId, change.category, change.importance, change.urgency, change.repeatAtMicros, change.owner
+            )
+    }
 }

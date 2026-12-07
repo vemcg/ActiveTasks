@@ -115,9 +115,12 @@ a matrix touch on MicroTasking's side.
    ActiveTasks-local only, never written to the Sheet - a `Progress` column was considered and
    dropped, since linked removal below already prevents any staleness a synced column would have
    solved) and either:
-   - **Complete (for now)**: removes the item immediately and queues the Web App's clear-priority
-     call (freeing the row back up for MicroTasking's queue); once it lands, MicroTasking is told
-     directly (`completedForNow`).
+   - **Complete (for now)** (changed 2026-12-06): opens a dialog with the priority matrix (starting
+     at the item's current importance/urgency) and a "Show this again in N days / weeks / months"
+     picker (default 1 week). Confirm keeps the item, with the new importance/urgency, progress back
+     to 0 and a repeat date, and queues `setRepeat`; the item is left off the lists until that date
+     arrives (see "Ownership and repeat date"). Cancel changes nothing. The row stays ActiveTasks's,
+     so MicroTasking is *not* told anything - it keeps leaving the row alone.
    - **Fully complete**: removes the item immediately and queues the delete-row call (same
      shift-up-rows convention MicroTasking's own `onEdit` description-clear already uses); once it
      lands, MicroTasking is told (`fullyCompleted`).
@@ -129,15 +132,62 @@ a matrix touch on MicroTasking's side.
 (extends the already-bound `scripts/populate_google_sheet.js`, `doGet`/`doPost` endpoints). Both
 apps call it over plain HTTPS - no OAuth, no Google Cloud project change, in either app.
 
-**Row identity** for every Apps Script call is `(tab name, description text)`, resolved
-server-side by the script - never a cached row index, since MicroTasking's existing row-delete
-logic shifts rows up and would make a cached index unsafe. A row that carries MicroTasking's
-per-row surrogate `taskId` (`ToDoItem.taskId`, added `6113146`) is looked up by that id instead,
-server-side (`findRowByTaskId_`) - immune to a description rename *and* a tab rename/move, since
-the lookup ignores `category`/`description` entirely once a `taskId` is sent. A row from a
-sheet/script that predates `taskId` still resolves the old way and is still vulnerable to a rename
-producing a "no such row" response - see the `RowNotFound` handling above and PUNCH_LIST.md
-"Harden against user edits to the shared Sheet".
+**Row identity** (changed 2026-12-06): every Apps Script row call is addressed by `taskId` **alone**
+- never tab, row number or description. The script finds the row by scanning every tab for that id
+(`findRowByTaskId_`), so a rename or a move to another tab doesn't matter; a `category` sent along is
+an advisory hint the server ignores. A call without a `taskId` is rejected (`missing_task_id`), and
+this app never sends one: a queued change with no `taskId` is dropped like a `RowNotFound`. The old
+`(tab, description)` fallback is gone from the script. To make that safe, both apps send the
+`repair` action once per process start (`TaskStore`, first sync): it gives every described row on
+every tab a Task ID (re-minting duplicates, e.g. from a copied row) and an owner, so whichever app
+runs first repairs the whole Sheet.
+
+## Ownership and repeat date (2026-12-06)
+
+Two more hidden, warning-protected Sheet columns, written only through the Web App, next to
+Importance (D), Urgency (E) and Task ID (F): **G "Owner"** and **H "Repeat At"** (matched by the
+script by position like the others). Contract with MicroTasking, identical in its `SPEC.md`:
+
+- **Owner** is `MicroTasking` or `ActiveTasks`: which app the task belongs to. A blank owner is
+  claimed by the existing rule - importance/urgency set means `ActiveTasks`, else `MicroTasking` -
+  by the `repair` pass and for any row typed later. An explicit owner is never overwritten by that
+  rule. `setPriority` (referral, activation, re-triage) makes the row ActiveTasks's; when it was
+  MicroTasking's, any repeat date it carried is cleared. ActiveTasks imports only rows whose owner
+  isn't `MicroTasking`; MicroTasking leaves rows owned by ActiveTasks out of its prompts.
+  **Who owns it after "Complete (for now)" is the user's explicit choice** (relayed 2026-12-06 by
+  MicroTasking's session as a user decision): the dialog's toggle is *Keep with ActiveTasks*
+  (default) / *Send to MicroTasking*, and `setRepeat` always carries `owner` - no rule from
+  importance/urgency. Sending it to MicroTasking drops the item from this app's lists at once (the
+  queued write counts as a completion, so a stale sync can't bring it back); MicroTasking holds the
+  task until the repeat date. `setRepeat` honors the explicit `owner` even with importance/urgency.
+  Handing a task back by any other route (the legacy `clearPriority`) is not queued by anything here.
+- **Repeat At** is a plain number of **microseconds since the epoch**, or blank. The value is
+  always local midnight (00:00) of the day the task should return, computed on the device from the
+  completion day plus N days/weeks/months (months are calendar months: Jan 31 + 1 month = Feb 28),
+  so a task completed at 2 PM with "in a week" is due from the first moment of that day, not 2 PM.
+  Due means `now >= repeatAt`. Local time zone is fine (`RepeatInterval.kt`, identical in
+  MicroTasking). The cell is number-formatted `0` so Sheets never shows it in scientific notation.
+- ActiveTasks keeps a not-yet-due item in its saved copy (progress, id, queued writes all intact) and
+  only leaves it off the lists (`dueItems`, re-evaluated each minute while open). A sync takes
+  `repeatAtMicros` from the Sheet; an unsent `setRepeat` is laid over the read like an unsent
+  priority change.
+- Wire: `GET ?action=getPriorities` rows now also carry `owner` and `repeatAtMicros`;
+  `GET ?action=getTasks` returns every described row (MicroTasking's read). `POST` actions
+  `setPriority`, `setRepeat` (`importance`,`urgency`,`repeatAtMicros`, optional `owner`),
+  `clearPriority`, `deleteRow`, `repair`; errors `{"ok":false,"error","code"}` with `code`
+  `missing_task_id` / `no_such_row` / `busy`. The script runs every POST under the script lock, so
+  the two apps' writes are applied one at a time.
+- "Not editable by the user" is as strong as the Sheets API allows: hidden columns under a
+  warning-only protection (a script can't do a hard one for the owner) - an editor who clicks
+  through the warning could still change them.
+- `POST createTask` (MicroTasking's new "+": `taskId` generated by the caller, `category` = an existing
+  tab, `description`, optional `link`, `importance`/`urgency`, `owner`, `repeatAtMicros`) appends a row
+  under the script lock; codes `no_such_tab`, `duplicate_task_id` (the caller treats it as already
+  created), `missing_task_id`, `missing_description`, `bad_owner`. ActiveTasks never calls it - it still
+  has no create-a-row path; a task MicroTasking creates for ActiveTasks arrives on the next sync.
+- Each list page's bottom-right control is a labeled **Activate** button (was a round "+"): it opens
+  Find Task for that list's tab, where the user picks a MicroTasking-owned task to pull over.
+- Old builds: not supported side by side - both apps and the script are updated together.
 
 **Superseded 2026-09-19:** the full request/response contract - connection code with a secret key,
 `hello`/`getTasks`/`createRow`/`createTab`/`setPriority`/`clearPriority`/`deleteRow`, error codes,
@@ -363,11 +413,13 @@ Only one sync runs at a time; a trigger that fires mid-sync schedules exactly on
 ### Pending-changes queue
 
 - Every Sheet write goes through a queue persisted in SharedPreferences (survives the app being
-  killed). Entries: the operation (`clearPriority` for Complete for now, `deleteRow` for Fully
-  complete, `setPriority` for re-triage - and `createRow` once Add item exists), `taskId`,
-  category, description, importance/urgency for `setPriority`, and when it was queued. A newer
-  `setPriority` for the same item replaces an older unsent one; a completion for an item drops any
-  unsent `setPriority` for it.
+  killed). Entries: the operation (`setRepeat` for Complete for now, `deleteRow` for Fully
+  complete, `setPriority` for re-triage - and `createRow` once Add item exists; `clearPriority` only
+  from a queue an older build saved), `taskId`, category, description, importance/urgency for
+  `setPriority`/`setRepeat`, `repeatAtMicros` for `setRepeat`, and when it was queued. A newer
+  `setPriority` for the same item replaces an older unsent one; a `setRepeat` replaces an unsent
+  `setPriority` or `setRepeat` (it carries the priority too) but a `setPriority` queued after it
+  does not erase its repeat date; a completion (`deleteRow`) drops any unsent `setPriority` for it.
 - The action takes effect locally at once, is queued, and a flush starts immediately. Flushes also
   run at the start of every sync.
 - Outcome of sending one entry:
@@ -498,6 +550,10 @@ session - decisions 6, 8 and 9 below are ActiveTasks-only.
   in the Sheet itself (the hidden/protected importance/urgency columns are internal plumbing, not
   a user-facing feature).
 - Per-list top-N override (currently one global setting only).
+- Handing a task from ActiveTasks back to MicroTasking (2026-12-06: deliberately left open).
+- Not yet exercised against a deployed script: the 2026-12-06 owner/repeat/taskId-only contract has
+  unit tests on this side only; the script change needs redeploying from MicroTasking's repo and a
+  device pass.
 
 ## Open questions (for later)
 

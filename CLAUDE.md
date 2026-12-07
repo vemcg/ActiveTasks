@@ -56,7 +56,7 @@ auto-trigger the release workflow, same convention as MicroTasking):
 
 ## Architecture
 
-Seven source files under `app/src/main/java/com/activetasks/app/`:
+Eight source files under `app/src/main/java/com/activetasks/app/`:
 
 - **`MainActivity.kt`** — the Activity plus every Compose screen: Settings (paste/QR-scan the
   Sheet URL, the Apps Script Web App URL, importance-weight and items-per-list settings - all a
@@ -68,7 +68,7 @@ Seven source files under `app/src/main/java/com/activetasks/app/`:
   progress / Open-link buttons underneath — no checkbox, no trash icon), `ItemDetailDialog`
   (priority matrix + progress slider only; a moved priority is queued for write-back on close), QR scanner (ML Kit barcode scanning, copied from
   MicroTasking's `QrScannerScreen`); `FindTaskScreen` (candidate cards with Activate; opened by the
-  header's circle-plus button or the per-list bottom-right one) reuses `ItemDetailDialog` with an
+  header's circle-plus button, or the labeled **Activate** button at the bottom right of each list page, which opens it for just that list's tab) reuses `ItemDetailDialog` with an
   Activate/Cancel pair as the activation dialog. There is deliberately **no** create-a-new-row path:
   a list only holds items that have a priority in the Sheet (`itemsToLoad` also purges anything a
   pre-referral build stored, gated by `ITEMS_SCHEMA_VERSION`). The carousel opens on the last-swiped list, else the
@@ -86,6 +86,11 @@ Seven source files under `app/src/main/java/com/activetasks/app/`:
 - **`TaskEvents.kt`** — the cross-app message contract with MicroTasking (explicit broadcast,
   signature-level permission shared by both apps; must match MicroTasking's copy exactly - see
   `SPEC.md` "Synchronization" > "Message contract, v1"), plus `TaskEventReceiver`.
+- **`RepeatInterval.kt`** — "show this again in N days/weeks/months": `repeatAtMicros` gives local
+  midnight of the target day as microseconds since the epoch (the Sheet's hidden "Repeat At" column),
+  `isDueNow` the due test. Identical in MicroTasking's copy - change them in step. "Complete for now"
+  keeps the item (new priority + repeat date, `TaskStore.completeForNow`) and `dueItems` hides it until
+  due; the Sheet's hidden Owner column says which app owns a row. See `SPEC.md` "Ownership and repeat date".
 - **`ConnectionUrls.kt`** — `checkSheetUrl`/`checkWebAppUrl` → `UrlCheck` (Blank / Invalid(message) /
   Valid(id, target)): the rules behind Settings' two URL boxes (`ConnectionUrlField` in
   `MainActivity.kt`). Identical in MicroTasking's own `ConnectionUrls.kt` - change them in step.

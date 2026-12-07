@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-26, after version v0.2.0-30 feature-convergence 2026-09-26
+// Updated 2026-12-06, after version v0.2.0-32 feature-convergence 2026-09-26
 package com.activetasks.app
 
 import org.json.JSONArray
@@ -26,8 +26,16 @@ data class ToDoItem(
     // MicroTasking's per-row surrogate key (its Sheet's hidden "Task ID" column), when the sheet
     // row carries one - see [toDoItemsFromReferredRows]. Null for rows from a sheet/script version
     // that predates it; such items keep matching by list+description text until re-synced.
-    val taskId: String? = null
+    val taskId: String? = null,
+    // Earliest moment this item may be shown again, as microseconds since the epoch at local
+    // midnight (see RepeatInterval.kt); null = no repeat date. Set by "Complete for now". An item
+    // that isn't due yet stays in the saved copy - it is only left off the lists (see [dueItems]).
+    val repeatAtMicros: Long? = null
 )
+
+/** The items that may be shown at [nowEpochMs]: every item whose repeat date (if any) has arrived. */
+fun dueItems(items: List<ToDoItem>, nowEpochMs: Long): List<ToDoItem> =
+    items.filter { isDueNow(it.repeatAtMicros, nowEpochMs) }
 
 /** Default importance weight (matches the old fixed important*2 + urgent formula's ratio). */
 const val DEFAULT_IMPORTANCE_WEIGHT = 2f
@@ -78,6 +86,7 @@ private fun itemToJson(item: ToDoItem): JSONObject = JSONObject().apply {
     put("addedAtEpochMs", item.addedAtEpochMs)
     put("doneAtEpochMs", item.doneAtEpochMs ?: JSONObject.NULL)
     put("taskId", item.taskId ?: JSONObject.NULL)
+    put("repeatAtMicros", item.repeatAtMicros ?: JSONObject.NULL)
 }
 
 private fun itemFromJson(json: JSONObject): ToDoItem = ToDoItem(
@@ -91,7 +100,8 @@ private fun itemFromJson(json: JSONObject): ToDoItem = ToDoItem(
     done = json.optBoolean("done", false),
     addedAtEpochMs = json.optLong("addedAtEpochMs", System.currentTimeMillis()),
     doneAtEpochMs = json.optNullableLong("doneAtEpochMs"),
-    taskId = json.optNullableString("taskId")
+    taskId = json.optNullableString("taskId"),
+    repeatAtMicros = json.optNullableLong("repeatAtMicros")
 )
 
 fun readToDoItems(json: String): List<ToDoItem> = runCatching {
@@ -175,7 +185,8 @@ fun toDoItemsFromReferredRows(
             link = row.link,
             taskId = row.taskId,
             importance = priority.importance,
-            urgency = priority.urgency
+            urgency = priority.urgency,
+            repeatAtMicros = priority.repeatAtMicros
         )
     }
 
@@ -249,9 +260,13 @@ fun toDoItemId(taskId: String?, listName: String, description: String): String =
 
 /** A Sheet write waiting to be sent - see SPEC.md "Synchronization" > "Pending-changes queue". */
 enum class PendingOp(val wireName: String) {
+    // Legacy: "complete for now" used to hand the row back to MicroTasking. Nothing queues it any
+    // more (SET_REPEAT replaced it); it stays so a queue saved by an older build still loads.
     CLEAR_PRIORITY("clearPriority"),
     DELETE_ROW("deleteRow"),
-    SET_PRIORITY("setPriority")
+    SET_PRIORITY("setPriority"),
+    // Complete for now: the item's new priority plus when it should come back (importance/urgency/repeatAtMicros).
+    SET_REPEAT("setRepeat")
 }
 
 data class PendingChange(
@@ -262,9 +277,19 @@ data class PendingChange(
     val taskId: String?,
     val importance: Float = 0f,
     val urgency: Float = 0f,
-    val queuedAtEpochMs: Long = System.currentTimeMillis()
+    val queuedAtEpochMs: Long = System.currentTimeMillis(),
+    val repeatAtMicros: Long? = null,
+    // For SET_REPEAT: the owner the user chose ("ActiveTasks" = keep it here, "MicroTasking" = send it
+    // over); always sent to the Web App. Null on other ops and on entries saved by an earlier build.
+    val owner: String? = null
 ) {
-    val isCompletion: Boolean get() = op != PendingOp.SET_PRIORITY
+    /**
+     * Takes the item off this app's lists for good (as opposed to changing its priority or repeat
+     * date): a deletion, a legacy clear, or a "complete for now" that sends the task to MicroTasking.
+     */
+    val isCompletion: Boolean
+        get() = op == PendingOp.CLEAR_PRIORITY || op == PendingOp.DELETE_ROW ||
+            (op == PendingOp.SET_REPEAT && owner == OWNER_MICROTASKING)
 }
 
 /**
@@ -275,7 +300,16 @@ data class PendingChange(
  */
 fun enqueuePendingChange(queue: List<PendingChange>, change: PendingChange): List<PendingChange> {
     if (queue.any { it.itemId == change.itemId && it.isCompletion }) return queue
-    return queue.filterNot { it.itemId == change.itemId && it.op == PendingOp.SET_PRIORITY } + change
+    // A repeat change carries the priority too, so it replaces an unsent priority change; a later
+    // plain priority change must not erase an unsent repeat date, so it only replaces another one.
+    return queue.filterNot {
+        it.itemId == change.itemId && (
+            it.op == change.op ||
+                // a completion makes every unsent priority/repeat write for the item moot
+                (change.isCompletion && !it.isCompletion) ||
+                (change.op == PendingOp.SET_REPEAT && it.op == PendingOp.SET_PRIORITY)
+            )
+    } + change
 }
 
 private fun pendingChangeToJson(change: PendingChange): JSONObject = JSONObject().apply {
@@ -287,6 +321,8 @@ private fun pendingChangeToJson(change: PendingChange): JSONObject = JSONObject(
     put("importance", change.importance.toDouble())
     put("urgency", change.urgency.toDouble())
     put("queuedAtEpochMs", change.queuedAtEpochMs)
+    put("repeatAtMicros", change.repeatAtMicros ?: JSONObject.NULL)
+    put("owner", change.owner ?: JSONObject.NULL)
 }
 
 fun readPendingChanges(json: String): List<PendingChange> = runCatching {
@@ -301,7 +337,9 @@ fun readPendingChanges(json: String): List<PendingChange> = runCatching {
             taskId = entry.optNullableString("taskId"),
             importance = entry.optDouble("importance", 0.0).toFloat(),
             urgency = entry.optDouble("urgency", 0.0).toFloat(),
-            queuedAtEpochMs = entry.optLong("queuedAtEpochMs", 0L)
+            queuedAtEpochMs = entry.optLong("queuedAtEpochMs", 0L),
+            repeatAtMicros = entry.optNullableLong("repeatAtMicros"),
+            owner = entry.optNullableString("owner")
         )
     }
 }.getOrDefault(emptyList())
@@ -341,7 +379,11 @@ fun reconcileWithSheet(
     fun resolvedPendingId(change: PendingChange): String = legacyToResolved[change.itemId] ?: change.itemId
 
     val pendingCompletionIds = pending.filter { it.isCompletion }.mapTo(mutableSetOf()) { resolvedPendingId(it) }
-    val pendingPriorities = pending.filter { it.op == PendingOp.SET_PRIORITY }.associateBy { resolvedPendingId(it) }
+    // Unsent priority/repeat writes, oldest first so the newest wins per item (a repeat change also
+    // carries a priority, a plain priority change after it only overrides the priority).
+    val pendingPriorities = pending
+        .filter { !it.isCompletion && (it.op == PendingOp.SET_PRIORITY || it.op == PendingOp.SET_REPEAT) }
+        .groupBy { resolvedPendingId(it) }
 
     // distinctBy guards against two sheet rows colliding on the same id - identical description
     // text in the same tab when neither row has a Task ID yet. LazyColumn hard-crashes on a
@@ -352,7 +394,12 @@ fun reconcileWithSheet(
             val local = existingByResolvedId[sheetItem.id]
             val merged = if (local == null) sheetItem
             else sheetItem.copy(progress = local.progress, addedAtEpochMs = local.addedAtEpochMs)
-            pendingPriorities[sheetItem.id]?.let { merged.copy(importance = it.importance, urgency = it.urgency) } ?: merged
+            pendingPriorities[sheetItem.id]
+                ?.fold(merged) { item, change ->
+                    val withPriority = item.copy(importance = change.importance, urgency = change.urgency)
+                    if (change.op == PendingOp.SET_REPEAT) withPriority.copy(repeatAtMicros = change.repeatAtMicros) else withPriority
+                }
+                ?: merged
         }
     val rebuiltIds = rebuilt.mapTo(mutableSetOf()) { it.id }
     // An item this device just activated (Find Task) or re-triaged has a queued priority write and
@@ -400,7 +447,7 @@ fun reconcileCompletedPending(
                 referredKeysByTab[change.category]?.let { change.rowKey() !in it } ?: false
             PendingOp.DELETE_ROW ->
                 rowsByTab[change.category]?.let { rows -> rows.none { it.rowKey() == change.rowKey() } } ?: false
-            PendingOp.SET_PRIORITY -> false
+            PendingOp.SET_PRIORITY, PendingOp.SET_REPEAT -> false
         }
     }
 }

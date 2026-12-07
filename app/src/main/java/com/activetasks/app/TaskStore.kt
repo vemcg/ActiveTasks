@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-26, after version v0.2.0-30 feature-convergence 2026-09-26
+// Updated 2026-12-06, after version v0.2.0-32 feature-convergence 2026-09-26
 package com.activetasks.app
 
 import android.content.Context
@@ -107,6 +107,10 @@ object TaskStore {
     // switched) - see requestSyncIfStale.
     @Volatile private var lastSuccessfulSyncAt: Long? = null
 
+    // The Web App URL the startup repair pass last succeeded against (null: not yet this process).
+    // Only touched under networkMutex.
+    private var repairedWebAppUrl: String? = null
+
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -172,15 +176,45 @@ object TaskStore {
         }
     }
 
-    /** Complete (for now) / Fully complete: the item leaves the list now; the Sheet write is queued. */
-    fun completeItem(context: Context, item: ToDoItem, fully: Boolean) {
+    /** Fully complete: the task is done for good - it leaves the list now and the row's deletion is queued. */
+    fun fullyCompleteItem(context: Context, item: ToDoItem) {
         ensureLoaded(context)
         synchronized(stateLock) {
             setItems(context, _items.value.filterNot { it.id == item.id })
             recordCompletion(context, item.id)
             val change = PendingChange(
-                op = if (fully) PendingOp.DELETE_ROW else PendingOp.CLEAR_PRIORITY,
+                op = PendingOp.DELETE_ROW,
                 itemId = item.id, category = item.list, description = item.description, taskId = item.taskId
+            )
+            setPending(context, enqueuePendingChange(_pending.value, change), stuck = _stuckCount.value > 0)
+        }
+        requestFlush(context)
+    }
+
+    /**
+     * Complete for now: the item keeps its place in the saved copy (it is still ActiveTasks's) but
+     * with the new [ToDoItem.importance]/[ToDoItem.urgency] the user just chose, progress back to 0
+     * for the next round, and [repeatAtMicros] as the moment it may be shown again - until then
+     * [dueItems] keeps it off the lists. The Sheet write is queued. Nothing is sent to
+     * MicroTasking: the row stays ActiveTasks's, so MicroTasking keeps leaving it alone - unless
+     * the user chose [owner] = MicroTasking, in which case the item is dropped from this app now and
+     * MicroTasking holds the task until [repeatAtMicros]. The owner is always sent to the Sheet.
+     */
+    fun completeForNow(context: Context, item: ToDoItem, repeatAtMicros: Long, owner: String) {
+        ensureLoaded(context)
+        synchronized(stateLock) {
+            val updated = item.copy(progress = 0, repeatAtMicros = repeatAtMicros)
+            // Sent to MicroTasking: no longer ours, so it leaves this list at once (the queued write
+            // is then a completion, which a sync's stale read can't bring back).
+            setItems(
+                context,
+                if (owner == OWNER_MICROTASKING) _items.value.filterNot { it.id == item.id }
+                else _items.value.map { if (it.id == item.id) updated else it }
+            )
+            val change = PendingChange(
+                op = PendingOp.SET_REPEAT, itemId = item.id, category = item.list, description = item.description,
+                taskId = item.taskId, importance = item.importance, urgency = item.urgency,
+                repeatAtMicros = repeatAtMicros, owner = owner
             )
             setPending(context, enqueuePendingChange(_pending.value, change), stuck = _stuckCount.value > 0)
         }
@@ -370,7 +404,11 @@ object TaskStore {
                 "Couldn't read your Sheet. Check the URL, that sharing is \"Anyone with the link can view\", " +
                     "and your connection."
             )
-        val referred = fetchAllPriorities(webAppUrl)
+        // Whichever app starts first repairs the whole Sheet (Task IDs, owners); once per Web App URL
+        // per process. A failure here (old script, offline) is not fatal - the read below decides.
+        if (repairedWebAppUrl != webAppUrl && repairSheet(webAppUrl)) repairedWebAppUrl = webAppUrl
+        // Rows MicroTasking owns are not ours even if they carry a priority.
+        val referred = fetchAllPriorities(webAppUrl)?.filter { it.owner != OWNER_MICROTASKING }
             ?: return SyncResult.Failure("Couldn't reach your Sheet's Web App. Check its URL and your connection.")
         val prioritiesByTab = referred
             .groupBy { it.category }
@@ -427,6 +465,7 @@ object TaskStore {
                 recentCompletions = emptyMap()
                 eventAddedAt.clear()
                 lastSuccessfulSyncAt = null
+                repairedWebAppUrl = null
                 _lastSyncMessage.value = ""
                 prefs(context).edit()
                     .putString(KEY_LISTS, "[]")
